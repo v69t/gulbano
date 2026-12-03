@@ -6,3 +6,4 @@ pillow
 numpy
 flask
 flask-cors
+disnake>=2.9.0

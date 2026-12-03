@@ -84,9 +84,9 @@ for slot_num, raw_line in enumerate(raw_token_lines, start=1):
     if stripped and not stripped.startswith("#"):
         token_entries.append((slot_num, stripped))
 
+# empty tokens.txt is allowed — public panel can append workers at runtime
 if not token_entries:
-    log_error("tokens.txt has no valid tokens! Add at least one token.")
-    sys.exit(1)
+    log_warn("tokens.txt empty at boot — waiting for panel to add workers.")
 
 
 def _parse_channel_line(raw_line):
@@ -343,6 +343,427 @@ if main_token:
     t = threading.Thread(target=run_main_controller, args=(main_token,), daemon=True, name="MainController")
     t.start()
     threads.append(t)
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PUBLIC FARM PANEL (disnake) — same process as selfbots
+# Concept: one entrypoint, bot panel starts workers (fitlab-style)
+# ═══════════════════════════════════════════════════════════════════════════
+
+GUILD_ID = 1517465560579838072
+FARM_CHANNEL_ID = 1568667436742484099
+WORKERS_JSON = "workers.json"
+
+def _read_lines(path):
+    if not brutality_ghosty.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        return [ln.rstrip("\n") for ln in f.readlines()]
+
+def _write_lines(path, lines):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + ("\n" if lines else ""))
+
+def _load_workers_json():
+    if not brutality_ghosty.path.exists(WORKERS_JSON):
+        return {}
+    try:
+        with open(WORKERS_JSON, "r", encoding="utf-8") as f:
+            return ghostop.load(f)
+    except Exception:
+        return {}
+
+def _save_workers_json(data):
+    with open(WORKERS_JSON, "w", encoding="utf-8") as f:
+        ghostop.dump(data, f, indent=2)
+
+def spawn_worker_now(token, channel_id=None):
+    """Shared spawn used by panel (immediate) and file watcher."""
+    global _next_slot, channels_map
+    with _file_lock:
+        if token in _active_tokens:
+            return _active_tokens[token]
+        slot = _next_slot
+        _next_slot += 1
+        _active_tokens[token] = slot
+        if channel_id is not None:
+            channels_map[slot] = int(channel_id) if channel_id else None
+        else:
+            _reload_channels_map()
+        log_info(f"Spawn worker slot {slot} (channel={channels_map.get(slot)})")
+        t = threading.Thread(
+            target=run_worker,
+            args=(slot, token),
+            daemon=True,
+            name=f"Worker-{slot}",
+        )
+        t.start()
+        threads.append(t)
+        return slot
+
+def append_worker_files(user_id, token, channel_id):
+    tokens = _read_lines(tokens_file)
+    channels = _read_lines(channels_file)
+    while len(channels) < len(tokens):
+        channels.append("")
+    tokens.append(token.strip())
+    channels.append(str(channel_id))
+    _write_lines(tokens_file, tokens)
+    _write_lines(channels_file, channels)
+    workers = _load_workers_json()
+    workers[str(user_id)] = {
+        "token": token.strip(),
+        "channel_id": str(channel_id),
+        "index": len(tokens) - 1,
+    }
+    _save_workers_json(workers)
+    return len(tokens) - 1
+
+def remove_worker_files(user_id):
+    workers = _load_workers_json()
+    key = str(user_id)
+    if key not in workers:
+        return False
+    entry = workers.pop(key)
+    idx = entry.get("index")
+    tokens = _read_lines(tokens_file)
+    channels = _read_lines(channels_file)
+    token = entry.get("token", "")
+    removed = False
+    if isinstance(idx, int) and 0 <= idx < len(tokens):
+        tokens.pop(idx)
+        if idx < len(channels):
+            channels.pop(idx)
+        for uid, w in workers.items():
+            if isinstance(w.get("index"), int) and w["index"] > idx:
+                w["index"] -= 1
+        removed = True
+    elif token in tokens:
+        i = tokens.index(token)
+        tokens.pop(i)
+        if i < len(channels):
+            channels.pop(i)
+        for uid, w in workers.items():
+            if isinstance(w.get("index"), int) and w["index"] > i:
+                w["index"] -= 1
+        removed = True
+    if removed:
+        _write_lines(tokens_file, tokens)
+        _write_lines(channels_file, channels)
+        _save_workers_json(workers)
+        # drop from active so watcher won't keep it; running thread dies on invalid/kill
+        with _file_lock:
+            _active_tokens.pop(token, None)
+    else:
+        _save_workers_json(workers)
+    return removed
+
+def user_has_session(user_id):
+    return str(user_id) in _load_workers_json()
+
+async def _validate_token(token):
+    import aiohttp
+    headers = {"Authorization": token.strip(), "Content-Type": "application/json"}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                "https://discord.com/api/v10/users/@me",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+    except Exception:
+        pass
+    return None
+
+async def _validate_channel_access(token, channel_id):
+    import aiohttp
+    headers = {"Authorization": token.strip(), "Content-Type": "application/json"}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"https://discord.com/api/v10/channels/{channel_id}",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                return resp.status == 200
+    except Exception:
+        pass
+    return False
+
+def run_farm_panel():
+    """disnake bot in its own thread — panel only, workers live in main threads."""
+    try:
+        import disnake
+        from disnake.ext import commands, tasks
+    except ImportError:
+        log_error("disnake not installed. pip install disnake")
+        return
+
+    bot_token = brutality_ghosty.environ.get("BOT_TOKEN", "").strip()
+    if not bot_token:
+        log_warn("BOT_TOKEN env not set — public farm panel disabled.")
+        return
+
+    # Python 3.10+ / 3.14: threads have no default event loop
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    intents = disnake.Intents.default()
+    intents.message_content = True
+    intents.guilds = True
+    farm_bot = commands.Bot(command_prefix=".", intents=intents, help_command=None, test_guilds=[GUILD_ID])
+
+    class AddWorkerModal(disnake.ui.Modal):
+        def __init__(self, owner_id, panel_message):
+            self.owner_id = owner_id
+            self.panel_message = panel_message
+            components = [
+                disnake.ui.TextInput(
+                    label="Your Discord User token",
+                    custom_id="user_token",
+                    style=disnake.TextInputStyle.short,
+                    placeholder="mfa.xxx or MTAxxx...",
+                    required=True,
+                    max_length=200,
+                ),
+                disnake.ui.TextInput(
+                    label="Channel Id",
+                    custom_id="channel_id",
+                    style=disnake.TextInputStyle.short,
+                    placeholder="123456789012345678",
+                    required=True,
+                    max_length=30,
+                ),
+            ]
+            super().__init__(title="Add Worker", components=components, custom_id="add_worker_modal")
+
+        async def callback(self, inter: disnake.ModalInteraction):
+            if inter.author.id != self.owner_id:
+                await inter.response.send_message(
+                    "Not your panel run .farm to start your own session.",
+                    ephemeral=True,
+                )
+                return
+            token = inter.text_values.get("user_token", "").strip()
+            ch_raw = inter.text_values.get("channel_id", "").strip()
+            if not token or not re.fullmatch(r"\d+", ch_raw):
+                await inter.response.send_message("Invalid arguments. Try again.", ephemeral=True)
+                return
+            channel_id = int(ch_raw)
+            await inter.response.defer(ephemeral=True)
+            user_data = await _validate_token(token)
+            if not user_data:
+                await inter.followup.send("Invalid arguments. Try again.", ephemeral=True)
+                return
+            if not await _validate_channel_access(token, channel_id):
+                await inter.followup.send("Invalid arguments. Try again.", ephemeral=True)
+                return
+            if user_has_session(inter.author.id):
+                await inter.followup.send(
+                    "Your session is currently running! Remove the existing one first.",
+                    ephemeral=True,
+                )
+                return
+            append_worker_files(inter.author.id, token, channel_id)
+            spawn_worker_now(token, channel_id)
+            try:
+                await self.panel_message.edit(content="Session started!", view=None)
+            except Exception:
+                pass
+            await inter.followup.send(
+                "Session started! run .start in the configured channel!",
+                ephemeral=True,
+            )
+
+    class AddWorkerView(disnake.ui.View):
+        def __init__(self, owner_id):
+            super().__init__(timeout=300)
+            self.owner_id = owner_id
+
+        @disnake.ui.button(label="Add Worker", style=disnake.ButtonStyle.primary, custom_id="btn_add_worker")
+        async def add_worker_btn(self, button, inter: disnake.MessageInteraction):
+            if inter.author.id != self.owner_id:
+                await inter.response.send_message(
+                    "Not your panel run .farm to start your own session.",
+                    ephemeral=True,
+                )
+                return
+            await inter.response.send_modal(AddWorkerModal(self.owner_id, inter.message))
+
+    class RemoveWorkerView(disnake.ui.View):
+        def __init__(self, owner_id):
+            super().__init__(timeout=300)
+            self.owner_id = owner_id
+
+        @disnake.ui.button(label="Remove Token", style=disnake.ButtonStyle.danger, custom_id="btn_remove_worker")
+        async def remove_worker_btn(self, button, inter: disnake.MessageInteraction):
+            if inter.author.id != self.owner_id:
+                await inter.response.send_message(
+                    "Not your panel run .farm to start your own session.",
+                    ephemeral=True,
+                )
+                return
+            removed = remove_worker_files(inter.author.id)
+            if removed:
+                try:
+                    await inter.message.edit(content="Token removed!", view=None)
+                except Exception:
+                    pass
+                await inter.response.send_message("Token removed!", ephemeral=True)
+            else:
+                await inter.response.send_message("No session found.", ephemeral=True)
+
+    @farm_bot.event
+    async def on_ready():
+        log_info(f"Farm panel online as {farm_bot.user}")
+        if not token_cleanup.is_running():
+            token_cleanup.start()
+
+    @farm_bot.command(name="farm")
+    async def farm_cmd(ctx):
+        if ctx.guild is None or ctx.guild.id != GUILD_ID:
+            return
+        if ctx.channel.id != FARM_CHANNEL_ID:
+            return
+        if user_has_session(ctx.author.id):
+            await ctx.reply(
+                "Your session is currently running! wanna change arguments? Remove the existing one first!!",
+                view=RemoveWorkerView(ctx.author.id),
+                mention_author=False,
+            )
+        else:
+            await ctx.reply(
+                "Click the button below and enter your discord account token and channel ID",
+                view=AddWorkerView(ctx.author.id),
+                mention_author=False,
+            )
+
+    @tasks.loop(minutes=5)
+    async def token_cleanup():
+        workers = _load_workers_json()
+        if not workers:
+            return
+        tokens = _read_lines(tokens_file)
+        channels = _read_lines(channels_file)
+        changed = False
+        entries = sorted(
+            ((uid, w) for uid, w in workers.items()),
+            key=lambda x: x[1].get("index", 0),
+            reverse=True,
+        )
+        for uid, w in entries:
+            token = w.get("token", "")
+            idx = w.get("index")
+            if not token:
+                continue
+            valid = await _validate_token(token)
+            if valid:
+                continue
+            if isinstance(idx, int) and 0 <= idx < len(tokens):
+                tokens.pop(idx)
+                if idx < len(channels):
+                    channels.pop(idx)
+                for other in workers.values():
+                    if isinstance(other.get("index"), int) and other["index"] > idx:
+                        other["index"] -= 1
+            workers.pop(uid, None)
+            with _file_lock:
+                _active_tokens.pop(token, None)
+            changed = True
+            log_warn(f"Dropped invalid token for user {uid}")
+        if changed:
+            _write_lines(tokens_file, tokens)
+            _write_lines(channels_file, channels)
+            _save_workers_json(workers)
+
+    @token_cleanup.before_loop
+    async def _before_cleanup():
+        await farm_bot.wait_until_ready()
+
+    # ensure files
+    for pth in (tokens_file, channels_file):
+        if not brutality_ghosty.path.exists(pth):
+            open(pth, "a").close()
+    if not brutality_ghosty.path.exists(WORKERS_JSON):
+        _save_workers_json({})
+
+    # Cannot use bot.run() in a non-main thread (signal handlers).
+    # start() + run_until_complete keeps panel off the main thread.
+    async def _panel_main():
+        try:
+            await farm_bot.start(bot_token)
+        finally:
+            if not farm_bot.is_closed():
+                await farm_bot.close()
+
+    try:
+        loop.run_until_complete(_panel_main())
+    except Exception as e:
+        log_error(f"Farm panel stopped: {e}")
+    finally:
+        try:
+            loop.close()
+        except Exception:
+            pass
+
+
+# ── shared spawn state ──────────────────────────────────────────────────────
+_active_tokens = {tok: slot for slot, tok in token_entries}
+_next_slot = max((s for s, _ in token_entries), default=0) + 1
+_file_lock = threading.Lock()
+
+def _reload_channels_map():
+    global channels_map
+    cmap = {}
+    if brutality_ghosty.path.exists(channels_file):
+        with open(channels_file, "r") as f:
+            raw_lines = f.readlines()
+        worker_idx = 0
+        for raw_line in raw_lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                worker_idx += 1
+                cmap[worker_idx] = None
+                continue
+            worker_idx += 1
+            cmap[worker_idx] = _parse_channel_line(raw_line)
+    channels_map = cmap
+    has_any = any(v is not None for v in channels_map.values())
+    manager.set_has_channels_config(has_any)
+    return cmap
+
+def _watch_tokens_loop():
+    """Backup: if files change outside panel, still spawn."""
+    log_info("Token file watcher online.")
+    while True:
+        try:
+            _time.sleep(8)
+            if not brutality_ghosty.path.exists(tokens_file):
+                continue
+            with open(tokens_file, "r") as f:
+                raw = f.readlines()
+            current = []
+            for raw_line in raw:
+                stripped = raw_line.strip()
+                if stripped and not stripped.startswith("#"):
+                    current.append(stripped)
+            for tok in current:
+                if tok not in _active_tokens:
+                    spawn_worker_now(tok)
+        except Exception as e:
+            log_warn(f"token watcher: {e}")
+
+# Start public panel (disnake) in background thread
+panel_t = threading.Thread(target=run_farm_panel, daemon=True, name="FarmPanel")
+panel_t.start()
+threads.append(panel_t)
+
+watch_t = threading.Thread(target=_watch_tokens_loop, daemon=True, name="TokenWatcher")
+watch_t.start()
+threads.append(watch_t)
 
 try:
     for t in threads:
